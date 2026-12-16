@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Tuple
 
 from .data import CLASSES, PERIODS, YieldProblemData
 from .models import (
@@ -72,8 +72,8 @@ def run_rolling_horizon_stochastic(
         transfer_mode=transfer_mode,
     )
 
-    # --- Take-off Realization ---
-    # 1) Rounded integer seats (matching Williams Section 14.24)
+    # --- Take-Off Realization (fleet locked to Period 3's final commitment) ---
+    # 1) Integer seats and physical integer transfers (matching Williams Section 14.24)
     yield_int, planes_int, sales_p3_int = solve_takeoff_allocation(
         data,
         committed_sales_p12=committed_p12,
@@ -82,8 +82,9 @@ def run_rolling_horizon_stochastic(
         max_rec_sales_p3=sol3.max_recommended_sales,
         transfer_mode=transfer_mode,
         integer_seats=True,
+        fixed_planes=sol3.planes_booked,
     )
-    # 2) Exact continuous LP relaxation of seat counts
+    # 2) Continuous seat counts with unrounded 10% transfer caps
     yield_cont, _, _ = solve_takeoff_allocation(
         data,
         committed_sales_p12=committed_p12,
@@ -92,6 +93,7 @@ def run_rolling_horizon_stochastic(
         max_rec_sales_p3=sol3.max_recommended_sales,
         transfer_mode=transfer_mode,
         integer_seats=False,
+        fixed_planes=sol3.planes_booked,
     )
 
     rev_p3 = sum(sales_p3_int[c] * sol3.chosen_prices[c] for c in CLASSES)
@@ -108,7 +110,7 @@ def run_rolling_horizon_stochastic(
 
 def evaluate_deterministic_against_actual(
     data: YieldProblemData, transfer_mode: TransferMode = "williams_book"
-) -> tuple[DeterministicPlan, Dict[int, Dict[str, float]], float]:
+) -> Tuple[DeterministicPlan, Dict[int, Dict[str, float]], float]:
     """Run deterministic expected-demand plan and evaluate strictly on actual demand."""
     plan = solve_deterministic_expected_demand(data, transfer_mode=transfer_mode)
 

@@ -53,7 +53,8 @@ def _add_capacity_constraints(
     n_var: pulp.LpVariable,
     data: YieldProblemData,
     transfer_mode: TransferMode,
-    round_transfer_caps: bool = False,
+    round_book_caps: bool = False,
+    integer_transfers: bool = False,
 ) -> None:
     """Attach seat capacity and class-transfer constraints for one scenario leaf.
 
@@ -64,16 +65,17 @@ def _add_capacity_constraints(
             bounded by 0.1 * C_c * n.
     """
     r = data.transfer_limit_ratio
+    var_cat = pulp.LpInteger if integer_transfers else pulp.LpContinuous
 
     if transfer_mode == "williams_book":
         u = {}
         v = {}
         for c in CLASSES:
             cap_limit = r * data.seat_capacity[c]
-            if round_transfer_caps:
+            if round_book_caps:
                 cap_limit = float(round(cap_limit))
-            u[c] = pulp.LpVariable(f"u_{tag}_{c}", lowBound=0, upBound=cap_limit)
-            v[c] = pulp.LpVariable(f"v_{tag}_{c}", lowBound=0, upBound=cap_limit)
+            u[c] = pulp.LpVariable(f"u_{tag}_{c}", lowBound=0, upBound=cap_limit, cat=var_cat)
+            v[c] = pulp.LpVariable(f"v_{tag}_{c}", lowBound=0, upBound=cap_limit, cat=var_cat)
             prob += (
                 total_sales_expr[c] + u[c] - v[c] - data.seat_capacity[c] * n_var <= 0,
                 f"cap_{tag}_{c}",
@@ -85,10 +87,10 @@ def _add_capacity_constraints(
 
     elif transfer_mode == "per_fleet_adjacent":
         # Directed adjacent transfers: t_FB (First -> Business), etc.
-        t_fb = pulp.LpVariable(f"t_FB_{tag}", lowBound=0)
-        t_bf = pulp.LpVariable(f"t_BF_{tag}", lowBound=0)
-        t_be = pulp.LpVariable(f"t_BE_{tag}", lowBound=0)
-        t_eb = pulp.LpVariable(f"t_EB_{tag}", lowBound=0)
+        t_fb = pulp.LpVariable(f"t_FB_{tag}", lowBound=0, cat=var_cat)
+        t_bf = pulp.LpVariable(f"t_BF_{tag}", lowBound=0, cat=var_cat)
+        t_be = pulp.LpVariable(f"t_BE_{tag}", lowBound=0, cat=var_cat)
+        t_eb = pulp.LpVariable(f"t_EB_{tag}", lowBound=0, cat=var_cat)
 
         # Outgoing transfer from each class <= 10% of that class's fleet capacity
         prob += (t_fb <= r * data.seat_capacity["First"] * n_var, f"tlim_F_{tag}")
@@ -114,7 +116,6 @@ def _add_capacity_constraints(
         )
     else:
         raise ValueError(f"Unknown transfer_mode: {transfer_mode}")
-
 
 def solve_period_1(
     data: YieldProblemData, transfer_mode: TransferMode = "williams_book"
@@ -391,11 +392,24 @@ def solve_takeoff_allocation(
     max_rec_sales_p3: Dict[str, float],
     transfer_mode: TransferMode = "williams_book",
     integer_seats: bool = True,
+    fixed_planes: int | None = None,
 ) -> Tuple[float, int, Dict[str, float]]:
     """Compute final Period 3 realized sales and take-off yield given actual demand."""
     prob = pulp.LpProblem("Yield_Management_Takeoff", pulp.LpMaximize)
 
-    n = pulp.LpVariable("n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger)
+    if fixed_planes is not None:
+        if not (0 <= fixed_planes <= data.max_planes):
+            raise ValueError(
+                f"fixed_planes must be in [0, {data.max_planes}], got {fixed_planes}"
+            )
+        n = pulp.LpVariable(
+            "n_planes", lowBound=fixed_planes, upBound=fixed_planes, cat=pulp.LpInteger
+        )
+    else:
+        n = pulp.LpVariable(
+            "n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger
+        )
+
     seat_cat = pulp.LpInteger if integer_seats else pulp.LpContinuous
 
     s3 = {}
@@ -404,7 +418,9 @@ def solve_takeoff_allocation(
         realized_cap = min(data.actual_demand[3][c][opt], max_rec_sales_p3[c])
         if integer_seats:
             realized_cap = round(realized_cap)
-        s3[c] = pulp.LpVariable(f"s3_final_{c}", lowBound=0, upBound=realized_cap, cat=seat_cat)
+        s3[c] = pulp.LpVariable(
+            f"s3_final_{c}", lowBound=0, upBound=realized_cap, cat=seat_cat
+        )
 
     prob += (
         committed_rev_p12
@@ -420,7 +436,8 @@ def solve_takeoff_allocation(
         n,
         data,
         transfer_mode,
-        round_transfer_caps=integer_seats,
+        round_book_caps=integer_seats,
+        integer_transfers=integer_seats,
     )
 
     _solve_cbc(prob)

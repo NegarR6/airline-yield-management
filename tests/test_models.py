@@ -55,3 +55,11 @@ def test_invalid_scenario_probabilities_raise_value_error() -> None:
     data = load_williams_data()
     with pytest.raises(ValueError, match="must sum to 1.0"):
         replace(data, scenario_probs={1: 0.2, 2: 0.7, 3: 0.2})
+
+def test_takeoff_locks_period_3_fleet_size_and_integer_transfers() -> None:
+    """Fleet size at take-off must remain fixed to Period 3's committed booking."""
+    data = load_williams_data()
+    ext_res = run_rolling_horizon_stochastic(data, transfer_mode="per_fleet_adjacent")
+
+    assert ext_res.final_planes == ext_res.stage_solutions[3].planes_booked == 3
+    assert ext_res.final_net_yield_integer_seats == pytest.approx(191_160.0, abs=1.0)
