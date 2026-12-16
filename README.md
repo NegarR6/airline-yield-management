@@ -2,56 +2,56 @@
 
 # ✈️ Airline Yield Management Optimization
 
-**Multi-Stage Stochastic Mixed-Integer Linear Programming (MILP) with Rolling-Horizon Recourse**
+**Multi-Stage Stochastic Mixed-Integer Linear Programming (MILP) with Rolling-Horizon Re-Optimization**
 
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PuLP](https://img.shields.io/badge/Solver-PuLP%20%7C%20CBC-2E86C1?style=for-the-badge)](https://coin-or.github.io/pulp/)
-[![Pytest](https://img.shields.io/badge/Tests-4%2F4%20Passing-1E8449?style=for-the-badge&logo=pytest&logoColor=white)](tests/test_models.py)
+[![Pytest](https://img.shields.io/badge/Tests-Passing-1E8449?style=for-the-badge&logo=pytest&logoColor=white)](tests/test_models.py)
 [![Methodology](https://img.shields.io/badge/Method-Stochastic%20MILP-D35400?style=for-the-badge)](#mathematical-formulation)
 
-*Dynamic seat pricing, fleet sizing, and adjacent capacity reallocation under demand uncertainty.*  
-*Benchmark implementation, numerical audit, and modeling extension of **H. Paul Williams (5th ed., Section 12.24)**.*
+*Dynamic seat pricing, provisional fleet sizing, and adjacent capacity reallocation under demand uncertainty.*  
+*Benchmark reproduction, numerical audit, and modeling extension of **H. Paul Williams (5th ed., Section 12.24)**.*
 
-[Key Results](#-executive-summary--key-results) •
-[Architecture](#-rolling-horizon-architecture) •
-[Math Model](#-mathematical-formulation) •
-[Visual Analysis](#-visual-analysis) •
-[Quickstart](#-quickstart)
+[Key Results](#executive-summary--key-results) •
+[Architecture](#rolling-horizon-re-optimization-architecture) •
+[Math Model](#mathematical-formulation) •
+[Visual Analysis](#visual-analysis) •
+[Quickstart](#quickstart)
 
 </div>
 
 ---
 
-##  Project Overview
+## Project Overview
 
 An airline seat is a classic **perishable inventory**: once the aircraft doors close, the value of an unsold seat drops to zero. Setting prices too low early burns scarce capacity, while pricing too high leaves seats empty under uncertain demand.
 
-This repository provides a clean, modular, and fully tested Python implementation of a **3-week multi-stage stochastic MILP** that jointly optimizes:
-- **Fleet Size ($n \in \{0,\dots,6\}$):** Number of aircraft to hire at `£50,000` each (`37 First / 38 Business / 47 Economy = 122 seats`).
-- **Dynamic Weekly Pricing ($p$):** Discrete selection of 1 out of 3 price levels per fare class across 3 weeks.
-- **Seat Allocation & Reallocation ($s, u, v$):** Sales quotas across all $3^3 = 27$ scenario paths with up to `10%` capacity transfer between adjacent fare classes.
+This repository provides a modular, fully tested Python implementation structured across **three explicit methodological tiers**:
+1. **Original Benchmark Model (Williams, Section 12.24 / 13.24):** 3-week multi-stage stochastic MILP with provisional fleet booking ($n \in \{0,\dots,6\}$ at `£50,000`/plane, `122 seats`/plane), discrete weekly pricing (3 options per class), and weekly recourse.
+2. **Computational Reformulation:** Exact linear simplification that removes 351 redundant revenue variables ($r$) and 702 Big-M constraints, plus fleet-locking and integer physical transfers at take-off.
+3. **Proposed Extension (`Per-Fleet Adjacent Transfer`):** Scales the 10% seat reallocation cap to total fleet capacity ($0.1 C_c n$) with explicit directed adjacent flow constraints ($F \leftrightarrow B$, $B \leftrightarrow E$).
 
 ---
 
-##  Executive Summary & Key Results
+## Executive Summary & Key Results
 
-| Model Formulation | Week 1 Expected (£) | Realized Take-Off Yield (£) | Gain vs. Baseline | Seats Sold (F / B / E) | Load Factor |
+| Model Formulation | Week 1 Expected (£) | Realized Take-Off Yield (£) | Realized Gain (Ex-Post) | Seats Sold (F / B / E) | Load Factor |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **1. Deterministic** *(Expected Demand, No Recourse)* | £180,309 | **£174,760** | Baseline | 108 / 117 / 136 | 98.6% *(5 empty)* |
 | **2. Stochastic + Recourse** *(Williams Book 14.24)* | £169,544 | **£184,780** | **+£10,020 (+5.7%)** | 115 / 115 / 136 | **100.0%** |
 | **3. Stochastic + Recourse** *(Per-Fleet Adjacent Ext.)* | £176,259 | **£191,160** | **+£16,400 (+9.4%)** | 120 / 119 / 127 | **100.0%** |
 
-###  Four Scientific Contributions
-1. **Tighter Equivalent LP/MILP Formulation:** Eliminated **351 redundant revenue variables ($r$)** and **702 Big-M constraints** from Williams's printed formulation by exploiting fixed price parameters ($P_{tch} \cdot s$), cutting constraint count by **58.5%** (`1,200 → 498`) with identical optimal solutions in `< 1.8s`.
-2. **Textbook Numerical Audit:** Identified a 5-seat demand-cap violation in Section 14.24's deterministic benchmark (`55` seats sold in Week 2 First Class vs. `50` actual demand in Table 12.19) plus a `£300` arithmetic discrepancy, establishing the true baseline at `£174,760` and explaining the exact `+£306` rounding relaxation gap (`£184,474 → £184,780`).
-3. **Per-Fleet Adjacent Transfer Extension:** Corrected the book's single-plane transfer cap ($0.1 C_c$) to scale with fleet size ($0.1 C_c n$) using explicit directed adjacent flow variables ($F \leftrightarrow B$, $B \leftrightarrow E$), unlocking **+£6,380 (+3.5%)** additional profit and `100%` First Class demand coverage (`120 / 120`).
-4. **Parametric Robustness Proof:** Sweeping plane hire cost $c \in [£10\text{k}, £135\text{k}]$ demonstrates that $Z^*(c)$ is convex piecewise-linear with slope $-n^*$ and that **$n^* = 3$ planes remains optimal across `£38,648 – £83,017`** (withstands up to `+66%` cost increases).
+### Key Scientific Contributions
+1. **Tighter Equivalent MILP Formulation:** Eliminated **351 redundant revenue variables ($r$)** and **702 Big-M constraints** from Williams's printed formulation by exploiting fixed price parameters ($P_{tch} \cdot s$), cutting constraint count by **58.5%** (`1,200 → 498`) with identical optimal solutions in `< 1.8s`.
+2. **Textbook Numerical Audit:** Identified a 5-seat demand-cap violation in Section 14.24's deterministic benchmark (`55` seats sold in Week 2 First Class vs. `50` actual demand in Table 12.19) plus a `£300` arithmetic discrepancy, establishing the strict baseline at `£174,760`. Also documented the exact `+£306` **rounding relaxation** (`£184,474 → £184,780`) caused by rounding the single-plane 10% transfer cap (`3.7 → 4`).
+3. **Per-Fleet Adjacent Transfer Extension:** Scaling the 10% transfer cap to fleet capacity ($0.1 C_c n$) drives **+£6,380 (+3.5%)** additional realized profit (`100%` First Class demand coverage, `120 / 120`), while explicit directed adjacent flows ($F \leftrightarrow B$, $B \leftrightarrow E$) prevent non-physical direct $E \to F$ reallocations.
+4. **Parametric Robustness Analysis:** Sweeping plane hire cost $c \in [£10\text{k}, £135\text{k}]$ shows that $Z^*(c) = \max_n(R^*_n - c \cdot n)$ is convex piecewise-linear with slope $-n^*$ and that **$n^* = 3$ planes remains optimal across `£38,648 – £83,017`** (withstands up to `+66%` cost increases).
 
 ---
 
-##  Rolling-Horizon Architecture
+## Rolling-Horizon Re-Optimization Architecture
 
-At the start of each week, the solver evaluates all remaining future scenario paths simultaneously, executes the current week's pricing decision, observes actual realized demand, fixes committed sales, and re-solves with recourse:
+At the start of each week, the solver evaluates all remaining future scenario paths simultaneously, executes the current week's pricing decision, observes out-of-sample realized demand (Table 12.19), fixes committed sales and revenue, and re-solves with recourse. Fleet size $n$ is booked **provisionally** during Weeks 1–3 (per Williams, Section 12.24) and **locked** to Period 3's final commitment at take-off:
 
 ```mermaid
 flowchart LR
@@ -59,12 +59,17 @@ flowchart LR
     B --> C["Fix W1 Sales & Rev<br/>Solve 2-Stage MILP<br/>(9 Scenario Paths)"]
     C --> D["Set W2 Prices<br/>Observe Realized Demand"]
     D --> E["Fix W1-W2 Sales & Rev<br/>Solve 1-Stage MILP<br/>(3 Scenario Paths)"]
-    E --> F["Set W3 Prices<br/>Take-Off Allocation<br/>Net Yield: £184,780 / £191,160"]
+    E --> F["Lock Fleet (n*=3)<br/>Take-Off Allocation<br/>Net Yield: £184,780 / £191,160"]
 ```
 
 ---
 
-##  Mathematical Formulation
+## Mathematical Formulation
+
+### Key Modeling Assumptions
+- **Statistical Independence:** Weekly demand scenarios are assumed statistically independent ($P(i,j,k) = Q_i Q_j Q_k$), matching Williams's benchmark formulation.
+- **Non-Anticipativity:** Pricing decisions in Week 2 ($p_{2ich}$) depend only on Week 1's realized scenario $i$, and Week 3 decisions ($p_{3ijch}$) depend only on $(i, j)$.
+- **Provisional Fleet Booking:** Aircraft count $n$ may be adjusted during Weeks 1–3 as uncertainty resolves, then fixed at take-off with integer physical seat transfers.
 
 ### Objective Function (Deterministic Equivalent MILP)
 Maximize expected net yield across all 27 scenario paths $(i, j, k) \in \{1,2,3\}^3$ with probabilities $Q_1=0.1, Q_2=0.7, Q_3=0.2$:
@@ -79,7 +84,7 @@ $$\max \; Z = \sum_{i,c,h} Q_i P_{1ch} s_{1ich} + \sum_{i,j,c,h} Q_i Q_j P_{2ch}
   $$t_{FB} \le 0.1 C_F n, \quad t_{BF} + t_{BE} \le 0.1 C_B n, \quad t_{EB} \le 0.1 C_E n$$
 
 <details>
-<summary><b> Click to view exact Weekly Execution Trajectory & Sensitivity Breakpoints</b></summary>
+<summary><b>Click to view exact Weekly Execution Trajectory & Sensitivity Breakpoints</b></summary>
 
 #### Weekly Benchmark Trajectory (Williams Model)
 | Stage | Planes ($n^*$) | Optimal Prices (F / B / E) | Expected Net Yield | Realized Sales (F / B / E) | Realized Gross Rev |
@@ -102,11 +107,11 @@ $$\max \; Z = \sum_{i,c,h} Q_i P_{1ch} s_{1ich} + \sum_{i,j,c,h} Q_i Q_j P_{2ch}
 
 ---
 
-##  Visual Analysis
+## Visual Analysis
 
 *(Charts automatically adapt to GitHub Light & Dark themes)*
 
-### 1. Operational Performance & Deterministic Optimism Trap (*Jensen's Inequality*)
+### 1. Operational Performance & Deterministic Optimism Bias (*Flaw of Averages*)
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="outputs/figures_dark/01_model_comparison.png">
@@ -136,7 +141,7 @@ $$\max \; Z = \sum_{i,c,h} Q_i P_{1ch} s_{1ich} + \sum_{i,j,c,h} Q_i Q_j P_{2ch}
 
 ---
 
-##  Repository Structure
+## Repository Structure
 
 ```text
 airline-yield-management/
@@ -161,11 +166,11 @@ airline-yield-management/
 
 ---
 
-##  Quickstart
+## Quickstart
 
 ### 1. Clone & Set Up Virtual Environment
 ```bash
-git clone [https://github.com/NegarR6/airline-yield-management.git](https://github.com/NegarR6/airline-yield-management.git)
+git clone https://github.com/NegarR6/airline-yield-management.git
 cd airline-yield-management
 
 python -m venv .venv
@@ -194,7 +199,7 @@ Open `notebooks/yield_management_presentation.ipynb` in VS Code or Jupyter, sele
 
 ---
 
-##  References
+## References
 
 1. **Williams, H. P.** (2013). *Model Building in Mathematical Programming* (5th ed.). John Wiley & Sons. (Sections 4.2, 12.24, 13.24 & 14.24).
 2. **Talluri, K. T., & van Ryzin, G. J.** (2004). *The Theory and Practice of Revenue Management*. Springer.

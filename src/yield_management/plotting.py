@@ -213,7 +213,7 @@ def plot_recourse_evolution(
     ax.set_ylim(164_000, 198_000)
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"£{x:,.0f}"))
 
-    leg = ax.legend(loc="lower left", frameon=True, facecolor=pal["legend_bg"], edgecolor=pal["grid"])
+    leg = ax.legend(loc="upper left", frameon=True, facecolor=pal["legend_bg"], edgecolor=pal["grid"])
     for txt in leg.get_texts():
         txt.set_color(pal["text"])
 
