@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, Literal, Tuple
+import math
+from dataclasses import dataclass, replace
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
 import pulp
 
 from .data import CLASSES, OPTIONS, PERIODS, SCENARIOS, YieldProblemData
 
-TransferMode = Literal["williams_book", "per_fleet_adjacent"]
+TransferMode = Literal["williams_book", "fleet_scaled_only", "per_fleet_adjacent"]
+CapRounding = Literal["none", "round", "floor"]
+
+
+def round_half_up(value: float) -> int:
+    """Standard half-up rounding (avoids Python's IEEE-754 banker's rounding)."""
+    return int(math.floor(value + 0.5 + 1e-9))
 
 
 @dataclass(frozen=True)
@@ -26,7 +34,7 @@ class StageSolution:
 
 @dataclass(frozen=True)
 class DeterministicPlan:
-    """Result of the expected-demand deterministic model solved at Period 1."""
+    """Result of the expected-demand deterministic model."""
 
     expected_net_yield: float
     planes_booked: int
@@ -34,6 +42,25 @@ class DeterministicPlan:
     chosen_prices: Dict[int, Dict[str, float]]
     planned_sales: Dict[int, Dict[str, float]]
     solver_status: str
+
+
+@dataclass(frozen=True)
+class ModelDimensions:
+    """Exact variable and constraint counts of a built LP/MILP model."""
+
+    num_variables: int
+    num_constraints: int
+
+
+@dataclass(frozen=True)
+class FleetBreakpointRow:
+    """Analytical expected gross revenue and optimal cost interval for fleet size n."""
+
+    planes: int
+    expected_gross_revenue: float
+    marginal_revenue: Optional[float]
+    cost_min: float
+    cost_max: Optional[float]
 
 
 def _solve_cbc(prob: pulp.LpProblem) -> str:
@@ -53,7 +80,7 @@ def _add_capacity_constraints(
     n_var: pulp.LpVariable,
     data: YieldProblemData,
     transfer_mode: TransferMode,
-    round_book_caps: bool = False,
+    cap_rounding: CapRounding = "none",
     integer_transfers: bool = False,
 ) -> None:
     """Attach seat capacity and class-transfer constraints for one scenario leaf.
@@ -61,6 +88,8 @@ def _add_capacity_constraints(
     Modes:
       - 'williams_book': Exact formulation from Williams (p. 339):
             u_c <= 0.1 * C_c, v_c <= 0.1 * C_c, sum(u_c) == sum(v_c)
+      - 'fleet_scaled_only': Ablation mode scaling book transfers to fleet capacity
+            (u_c, v_c <= 0.1 * C_c * n, sum(u_c) == sum(v_c)) without adjacency.
       - 'per_fleet_adjacent': Strictly adjacent transfers (F<->B, B<->E)
             bounded by 0.1 * C_c * n.
     """
@@ -72,10 +101,32 @@ def _add_capacity_constraints(
         v = {}
         for c in CLASSES:
             cap_limit = r * data.seat_capacity[c]
-            if round_book_caps:
-                cap_limit = float(round(cap_limit))
+            if cap_rounding == "round":
+                cap_limit = float(round_half_up(cap_limit))
+            elif cap_rounding == "floor":
+                cap_limit = float(math.floor(cap_limit))
+            elif cap_rounding != "none":
+                raise ValueError(f"Unknown cap_rounding: {cap_rounding}")
+
             u[c] = pulp.LpVariable(f"u_{tag}_{c}", lowBound=0, upBound=cap_limit, cat=var_cat)
             v[c] = pulp.LpVariable(f"v_{tag}_{c}", lowBound=0, upBound=cap_limit, cat=var_cat)
+            prob += (
+                total_sales_expr[c] + u[c] - v[c] - data.seat_capacity[c] * n_var <= 0,
+                f"cap_{tag}_{c}",
+            )
+        prob += (
+            pulp.lpSum(u[c] for c in CLASSES) - pulp.lpSum(v[c] for c in CLASSES) == 0,
+            f"transfer_balance_{tag}",
+        )
+
+    elif transfer_mode == "fleet_scaled_only":
+        u = {}
+        v = {}
+        for c in CLASSES:
+            u[c] = pulp.LpVariable(f"u_{tag}_{c}", lowBound=0, cat=var_cat)
+            v[c] = pulp.LpVariable(f"v_{tag}_{c}", lowBound=0, cat=var_cat)
+            prob += (u[c] <= r * data.seat_capacity[c] * n_var, f"ulim_{tag}_{c}")
+            prob += (v[c] <= r * data.seat_capacity[c] * n_var, f"vlim_{tag}_{c}")
             prob += (
                 total_sales_expr[c] + u[c] - v[c] - data.seat_capacity[c] * n_var <= 0,
                 f"cap_{tag}_{c}",
@@ -117,25 +168,65 @@ def _add_capacity_constraints(
     else:
         raise ValueError(f"Unknown transfer_mode: {transfer_mode}")
 
-def solve_period_1(
-    data: YieldProblemData, transfer_mode: TransferMode = "williams_book"
-) -> StageSolution:
-    """Solve the full 3-stage stochastic MILP at the start of Period 1."""
-    prob = pulp.LpProblem("Yield_Management_Period_1", pulp.LpMaximize)
 
-    # Decision variables
-    n = pulp.LpVariable("n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger)
+def _make_planes_var(data: YieldProblemData, fixed_planes: Optional[int]) -> pulp.LpVariable:
+    """Create the integer fleet variable n, optionally fixed to a specific value."""
+    if fixed_planes is not None:
+        if not (0 <= fixed_planes <= data.max_planes):
+            raise ValueError(
+                f"fixed_planes must be in [0, {data.max_planes}], got {fixed_planes}"
+            )
+        return pulp.LpVariable(
+            "n_planes", lowBound=fixed_planes, upBound=fixed_planes, cat=pulp.LpInteger
+        )
+    return pulp.LpVariable(
+        "n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger
+    )
+
+
+def build_period_1_model(
+    data: YieldProblemData,
+    transfer_mode: TransferMode = "williams_book",
+    include_big_m_revenue: bool = False,
+    fixed_planes: Optional[int] = None,
+    fixed_p1_options: Optional[Dict[str, int]] = None,
+    fixed_all_price_options: Optional[Dict[int, Dict[str, int]]] = None,
+) -> Tuple[pulp.LpProblem, Dict[str, Any]]:
+    """Build the 3-stage stochastic MILP at the start of Period 1.
+
+    Setting `include_big_m_revenue=True` builds Williams's full printed formulation
+    with 351 auxiliary revenue variables (r) and 702 Big-M constraints for exact
+    equivalence verification.
+    """
+    name = (
+        "Yield_Management_Period_1_BigM"
+        if include_big_m_revenue
+        else "Yield_Management_Period_1"
+    )
+    prob = pulp.LpProblem(name, pulp.LpMaximize)
+
+    n = _make_planes_var(data, fixed_planes)
+
+    p1_fix = fixed_all_price_options[1] if fixed_all_price_options else fixed_p1_options
+    p2_fix = fixed_all_price_options[2] if fixed_all_price_options else None
+    p3_fix = fixed_all_price_options[3] if fixed_all_price_options else None
+
+    def _binary_var(vname: str, fixed_choice: Optional[int], opt: int) -> pulp.LpVariable:
+        if fixed_choice is None:
+            return pulp.LpVariable(vname, cat=pulp.LpBinary)
+        val = 1 if opt == fixed_choice else 0
+        return pulp.LpVariable(vname, lowBound=val, upBound=val, cat=pulp.LpInteger)
 
     p1 = {
-        (c, h): pulp.LpVariable(f"p1_{c}_{h}", cat=pulp.LpBinary)
+        (c, h): _binary_var(f"p1_{c}_{h}", p1_fix[c] if p1_fix else None, h)
         for c in CLASSES for h in OPTIONS
     }
     p2 = {
-        (i, c, h): pulp.LpVariable(f"p2_{i}_{c}_{h}", cat=pulp.LpBinary)
+        (i, c, h): _binary_var(f"p2_{i}_{c}_{h}", p2_fix[c] if p2_fix else None, h)
         for i in SCENARIOS for c in CLASSES for h in OPTIONS
     }
     p3 = {
-        (i, j, c, h): pulp.LpVariable(f"p3_{i}_{j}_{c}_{h}", cat=pulp.LpBinary)
+        (i, j, c, h): _binary_var(f"p3_{i}_{j}_{c}_{h}", p3_fix[c] if p3_fix else None, h)
         for i in SCENARIOS for j in SCENARIOS for c in CLASSES for h in OPTIONS
     }
 
@@ -153,23 +244,77 @@ def solve_period_1(
         for c in CLASSES for h in OPTIONS
     }
 
-    # Objective: Maximize expected revenue minus plane hire cost
     Q = data.scenario_probs
     P = data.prices
-    expected_rev_1 = pulp.lpSum(
-        Q[i] * P[1][c][h] * s1[i, c, h]
-        for i in SCENARIOS for c in CLASSES for h in OPTIONS
-    )
-    expected_rev_2 = pulp.lpSum(
-        Q[i] * Q[j] * P[2][c][h] * s2[i, j, c, h]
-        for i in SCENARIOS for j in SCENARIOS for c in CLASSES for h in OPTIONS
-    )
-    expected_rev_3 = pulp.lpSum(
-        Q[i] * Q[j] * Q[k] * P[3][c][h] * s3[i, j, k, c, h]
-        for i in SCENARIOS for j in SCENARIOS for k in SCENARIOS
-        for c in CLASSES for h in OPTIONS
-    )
-    prob += expected_rev_1 + expected_rev_2 + expected_rev_3 - data.plane_cost * n
+    D = data.forecast_demand
+
+    if include_big_m_revenue:
+        r1 = {
+            (i, c, h): pulp.LpVariable(f"r1_{i}_{c}_{h}", lowBound=0)
+            for i in SCENARIOS for c in CLASSES for h in OPTIONS
+        }
+        r2 = {
+            (i, j, c, h): pulp.LpVariable(f"r2_{i}_{j}_{c}_{h}", lowBound=0)
+            for i in SCENARIOS for j in SCENARIOS for c in CLASSES for h in OPTIONS
+        }
+        r3 = {
+            (i, j, k, c, h): pulp.LpVariable(f"r3_{i}_{j}_{k}_{c}_{h}", lowBound=0)
+            for i in SCENARIOS for j in SCENARIOS for k in SCENARIOS
+            for c in CLASSES for h in OPTIONS
+        }
+        expected_rev_1 = pulp.lpSum(
+            Q[i] * r1[i, c, h] for i in SCENARIOS for c in CLASSES for h in OPTIONS
+        )
+        expected_rev_2 = pulp.lpSum(
+            Q[i] * Q[j] * r2[i, j, c, h]
+            for i in SCENARIOS for j in SCENARIOS for c in CLASSES for h in OPTIONS
+        )
+        expected_rev_3 = pulp.lpSum(
+            Q[i] * Q[j] * Q[k] * r3[i, j, k, c, h]
+            for i in SCENARIOS for j in SCENARIOS for k in SCENARIOS
+            for c in CLASSES for h in OPTIONS
+        )
+        prob += expected_rev_1 + expected_rev_2 + expected_rev_3 - data.plane_cost * n
+
+        # 702 Big-M revenue linearization constraints (2 per revenue variable)
+        for i in SCENARIOS:
+            for c in CLASSES:
+                for h in OPTIONS:
+                    prob += r1[i, c, h] <= P[1][c][h] * s1[i, c, h]
+                    prob += (
+                        r1[i, c, h]
+                        >= P[1][c][h] * s1[i, c, h]
+                        - P[1][c][h] * D[1][i][c][h] * (1 - p1[c, h])
+                    )
+                    for j in SCENARIOS:
+                        prob += r2[i, j, c, h] <= P[2][c][h] * s2[i, j, c, h]
+                        prob += (
+                            r2[i, j, c, h]
+                            >= P[2][c][h] * s2[i, j, c, h]
+                            - P[2][c][h] * D[2][j][c][h] * (1 - p2[i, c, h])
+                        )
+                        for k in SCENARIOS:
+                            prob += r3[i, j, k, c, h] <= P[3][c][h] * s3[i, j, k, c, h]
+                            prob += (
+                                r3[i, j, k, c, h]
+                                >= P[3][c][h] * s3[i, j, k, c, h]
+                                - P[3][c][h] * D[3][k][c][h] * (1 - p3[i, j, c, h])
+                            )
+    else:
+        expected_rev_1 = pulp.lpSum(
+            Q[i] * P[1][c][h] * s1[i, c, h]
+            for i in SCENARIOS for c in CLASSES for h in OPTIONS
+        )
+        expected_rev_2 = pulp.lpSum(
+            Q[i] * Q[j] * P[2][c][h] * s2[i, j, c, h]
+            for i in SCENARIOS for j in SCENARIOS for c in CLASSES for h in OPTIONS
+        )
+        expected_rev_3 = pulp.lpSum(
+            Q[i] * Q[j] * Q[k] * P[3][c][h] * s3[i, j, k, c, h]
+            for i in SCENARIOS for j in SCENARIOS for k in SCENARIOS
+            for c in CLASSES for h in OPTIONS
+        )
+        prob += expected_rev_1 + expected_rev_2 + expected_rev_3 - data.plane_cost * n
 
     # Exactly one price option chosen per class at each decision node
     for c in CLASSES:
@@ -180,7 +325,6 @@ def solve_period_1(
                 prob += pulp.lpSum(p3[i, j, c, h] for h in OPTIONS) == 1
 
     # Sales bounded by forecast demand of the chosen price option
-    D = data.forecast_demand
     for i in SCENARIOS:
         for c in CLASSES:
             for h in OPTIONS:
@@ -206,8 +350,35 @@ def solve_period_1(
                     prob, f"{i}{j}{k}", sales_expr, n, data, transfer_mode
                 )
 
+    return prob, {"n": n, "p1": p1, "s1": s1}
+
+
+def solve_period_1_with_dimensions(
+    data: YieldProblemData,
+    transfer_mode: TransferMode = "williams_book",
+    include_big_m_revenue: bool = False,
+    fixed_planes: Optional[int] = None,
+    fixed_p1_options: Optional[Dict[str, int]] = None,
+    fixed_all_price_options: Optional[Dict[int, Dict[str, int]]] = None,
+) -> Tuple[StageSolution, ModelDimensions]:
+    """Solve Period 1 MILP and return both the solution and exact model dimensions."""
+    prob, handles = build_period_1_model(
+        data,
+        transfer_mode=transfer_mode,
+        include_big_m_revenue=include_big_m_revenue,
+        fixed_planes=fixed_planes,
+        fixed_p1_options=fixed_p1_options,
+        fixed_all_price_options=fixed_all_price_options,
+    )
+    dims = ModelDimensions(
+        num_variables=len(prob.variables()),
+        num_constraints=len(prob.constraints),
+    )
     status = _solve_cbc(prob)
 
+    n = handles["n"]
+    p1 = handles["p1"]
+    s1 = handles["s1"]
     chosen_opt = {
         c: next(h for h in OPTIONS if pulp.value(p1[c, h]) > 0.5) for c in CLASSES
     }
@@ -216,15 +387,75 @@ def solve_period_1(
         for c in CLASSES
     }
 
-    return StageSolution(
+    sol = StageSolution(
         period=1,
         expected_net_yield=float(pulp.value(prob.objective)),
         planes_booked=int(round(pulp.value(n))),
         chosen_options=chosen_opt,
-        chosen_prices={c: P[1][c][chosen_opt[c]] for c in CLASSES},
+        chosen_prices={c: data.prices[1][c][chosen_opt[c]] for c in CLASSES},
         max_recommended_sales=max_rec_sales,
         solver_status=status,
     )
+    return sol, dims
+
+
+def solve_period_1(
+    data: YieldProblemData,
+    transfer_mode: TransferMode = "williams_book",
+    fixed_planes: Optional[int] = None,
+    fixed_p1_options: Optional[Dict[str, int]] = None,
+    fixed_all_price_options: Optional[Dict[int, Dict[str, int]]] = None,
+) -> StageSolution:
+    """Solve the full 3-stage stochastic MILP at the start of Period 1."""
+    sol, _ = solve_period_1_with_dimensions(
+        data,
+        transfer_mode=transfer_mode,
+        include_big_m_revenue=False,
+        fixed_planes=fixed_planes,
+        fixed_p1_options=fixed_p1_options,
+        fixed_all_price_options=fixed_all_price_options,
+    )
+    return sol
+
+
+def compute_fleet_breakpoints(
+    data: YieldProblemData,
+    transfer_mode: TransferMode = "williams_book",
+) -> List[FleetBreakpointRow]:
+    """Compute exact expected gross revenue R*_n and optimal cost intervals for n = 0..max_planes."""
+    zero_cost_data = replace(data, plane_cost=0.0)
+    revenues: List[float] = []
+    for k in range(data.max_planes + 1):
+        sol = solve_period_1(zero_cost_data, transfer_mode=transfer_mode, fixed_planes=k)
+        revenues.append(sol.expected_net_yield)
+
+    rows: List[FleetBreakpointRow] = []
+    for k in range(data.max_planes + 1):
+        marginal = None if k == 0 else revenues[k] - revenues[k - 1]
+        # Exact upper-envelope optimality bounds for Z*(c) = max_n (R*_n - c * n)
+        lower_candidates = [0.0] + [
+            (revenues[j] - revenues[k]) / (j - k)
+            for j in range(k + 1, data.max_planes + 1)
+        ]
+        cost_min = max(lower_candidates)
+        if k == 0:
+            cost_max: Optional[float] = None
+        else:
+            upper_candidates = [
+                (revenues[k] - revenues[j]) / (k - j) for j in range(0, k)
+            ]
+            cost_max = min(upper_candidates)
+
+        rows.append(
+            FleetBreakpointRow(
+                planes=k,
+                expected_gross_revenue=revenues[k],
+                marginal_revenue=marginal,
+                cost_min=cost_min,
+                cost_max=cost_max,
+            )
+        )
+    return rows
 
 
 def solve_period_2(
@@ -236,7 +467,7 @@ def solve_period_2(
     """Solve the 2-stage stochastic MILP at the start of Period 2 (with recourse)."""
     prob = pulp.LpProblem("Yield_Management_Period_2", pulp.LpMaximize)
 
-    n = pulp.LpVariable("n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger)
+    n = _make_planes_var(data, fixed_planes=None)
     p2 = {
         (c, h): pulp.LpVariable(f"p2_{c}_{h}", cat=pulp.LpBinary)
         for c in CLASSES for h in OPTIONS
@@ -325,7 +556,7 @@ def solve_period_3(
     """Solve the 1-stage stochastic MILP at the start of Period 3 (with recourse)."""
     prob = pulp.LpProblem("Yield_Management_Period_3", pulp.LpMaximize)
 
-    n = pulp.LpVariable("n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger)
+    n = _make_planes_var(data, fixed_planes=None)
     p3 = {
         (c, h): pulp.LpVariable(f"p3_{c}_{h}", cat=pulp.LpBinary)
         for c in CLASSES for h in OPTIONS
@@ -392,32 +623,24 @@ def solve_takeoff_allocation(
     max_rec_sales_p3: Dict[str, float],
     transfer_mode: TransferMode = "williams_book",
     integer_seats: bool = True,
-    fixed_planes: int | None = None,
+    fixed_planes: Optional[int] = None,
+    cap_rounding: Optional[CapRounding] = None,
 ) -> Tuple[float, int, Dict[str, float]]:
     """Compute final Period 3 realized sales and take-off yield given actual demand."""
     prob = pulp.LpProblem("Yield_Management_Takeoff", pulp.LpMaximize)
-
-    if fixed_planes is not None:
-        if not (0 <= fixed_planes <= data.max_planes):
-            raise ValueError(
-                f"fixed_planes must be in [0, {data.max_planes}], got {fixed_planes}"
-            )
-        n = pulp.LpVariable(
-            "n_planes", lowBound=fixed_planes, upBound=fixed_planes, cat=pulp.LpInteger
-        )
-    else:
-        n = pulp.LpVariable(
-            "n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger
-        )
+    n = _make_planes_var(data, fixed_planes=fixed_planes)
 
     seat_cat = pulp.LpInteger if integer_seats else pulp.LpContinuous
+    effective_rounding: CapRounding = (
+        cap_rounding if cap_rounding is not None else ("round" if integer_seats else "none")
+    )
 
     s3 = {}
     for c in CLASSES:
         opt = chosen_options_p3[c]
-        realized_cap = min(data.actual_demand[3][c][opt], max_rec_sales_p3[c])
+        realized_cap = min(float(data.actual_demand[3][c][opt]), float(max_rec_sales_p3[c]))
         if integer_seats:
-            realized_cap = round(realized_cap)
+            realized_cap = float(round_half_up(realized_cap))
         s3[c] = pulp.LpVariable(
             f"s3_final_{c}", lowBound=0, upBound=realized_cap, cat=seat_cat
         )
@@ -436,7 +659,7 @@ def solve_takeoff_allocation(
         n,
         data,
         transfer_mode,
-        round_book_caps=integer_seats,
+        cap_rounding=effective_rounding,
         integer_transfers=integer_seats,
     )
 
@@ -446,18 +669,94 @@ def solve_takeoff_allocation(
 
 
 def solve_deterministic_expected_demand(
-    data: YieldProblemData, transfer_mode: TransferMode = "williams_book"
+    data: YieldProblemData,
+    transfer_mode: TransferMode = "williams_book",
+    start_period: int = 1,
+    committed_sales: Optional[Dict[str, float]] = None,
+    committed_rev: float = 0.0,
+    round_expected_demand: bool = False,
 ) -> DeterministicPlan:
-    """Solve the deterministic MILP using expected demand (without recourse)."""
-    prob = pulp.LpProblem("Yield_Management_Deterministic", pulp.LpMaximize)
+    """Solve the deterministic MILP using expected demand from `start_period` onward."""
+    active_periods = [t for t in PERIODS if t >= start_period]
+    base_sales = committed_sales if committed_sales is not None else {c: 0.0 for c in CLASSES}
 
-    n = pulp.LpVariable("n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger)
+    prob = pulp.LpProblem(f"Yield_Management_Deterministic_P{start_period}", pulp.LpMaximize)
+    n = _make_planes_var(data, fixed_planes=None)
+
     p = {
         (t, c, h): pulp.LpVariable(f"p_{t}_{c}_{h}", cat=pulp.LpBinary)
-        for t in PERIODS for c in CLASSES for h in OPTIONS
+        for t in active_periods for c in CLASSES for h in OPTIONS
     }
     s = {
         (t, c, h): pulp.LpVariable(f"s_{t}_{c}_{h}", lowBound=0)
+        for t in active_periods for c in CLASSES for h in OPTIONS
+    }
+
+    prob += (
+        committed_rev
+        + pulp.lpSum(
+            data.prices[t][c][h] * s[t, c, h]
+            for t in active_periods for c in CLASSES for h in OPTIONS
+        )
+        - data.plane_cost * n
+    )
+
+    for t in active_periods:
+        for c in CLASSES:
+            prob += pulp.lpSum(p[t, c, h] for h in OPTIONS) == 1
+            for h in OPTIONS:
+                exp_d = data.expected_demand(t, c, h)
+                if round_expected_demand:
+                    exp_d = float(round_half_up(exp_d))
+                prob += s[t, c, h] <= exp_d * p[t, c, h]
+
+    sales_expr = {
+        c: base_sales[c] + pulp.lpSum(s[t, c, h] for t in active_periods for h in OPTIONS)
+        for c in CLASSES
+    }
+    _add_capacity_constraints(prob, f"det_p{start_period}", sales_expr, n, data, transfer_mode)
+
+    status = _solve_cbc(prob)
+
+    chosen_options = {
+        t: {c: next(h for h in OPTIONS if pulp.value(p[t, c, h]) > 0.5) for c in CLASSES}
+        for t in active_periods
+    }
+    chosen_prices = {
+        t: {c: data.prices[t][c][chosen_options[t][c]] for c in CLASSES}
+        for t in active_periods
+    }
+    planned_sales = {
+        t: {c: float(pulp.value(s[t, c, chosen_options[t][c]])) for c in CLASSES}
+        for t in active_periods
+    }
+
+    return DeterministicPlan(
+        expected_net_yield=float(pulp.value(prob.objective)),
+        planes_booked=int(round(pulp.value(n))),
+        chosen_options=chosen_options,
+        chosen_prices=chosen_prices,
+        planned_sales=planned_sales,
+        solver_status=status,
+    )
+
+
+def solve_perfect_information_hindsight(
+    data: YieldProblemData,
+    transfer_mode: TransferMode = "williams_book",
+    integer_seats: bool = False,
+) -> Tuple[float, int, Dict[int, Dict[str, float]]]:
+    """Hindsight upper bound: solve MILP with perfect foresight of Table 12.19 actual demand."""
+    prob = pulp.LpProblem("Yield_Management_Perfect_Info", pulp.LpMaximize)
+    n = _make_planes_var(data, fixed_planes=None)
+    seat_cat = pulp.LpInteger if integer_seats else pulp.LpContinuous
+
+    p = {
+        (t, c, h): pulp.LpVariable(f"p_pi_{t}_{c}_{h}", cat=pulp.LpBinary)
+        for t in PERIODS for c in CLASSES for h in OPTIONS
+    }
+    s = {
+        (t, c, h): pulp.LpVariable(f"s_pi_{t}_{c}_{h}", lowBound=0, cat=seat_cat)
         for t in PERIODS for c in CLASSES for h in OPTIONS
     }
 
@@ -473,34 +772,28 @@ def solve_deterministic_expected_demand(
         for c in CLASSES:
             prob += pulp.lpSum(p[t, c, h] for h in OPTIONS) == 1
             for h in OPTIONS:
-                exp_d = data.expected_demand(t, c, h)
-                prob += s[t, c, h] <= exp_d * p[t, c, h]
+                prob += s[t, c, h] <= data.actual_demand[t][c][h] * p[t, c, h]
 
     sales_expr = {
         c: pulp.lpSum(s[t, c, h] for t in PERIODS for h in OPTIONS) for c in CLASSES
     }
-    _add_capacity_constraints(prob, "det", sales_expr, n, data, transfer_mode)
-
-    status = _solve_cbc(prob)
-
-    chosen_options = {
-        t: {c: next(h for h in OPTIONS if pulp.value(p[t, c, h]) > 0.5) for c in CLASSES}
-        for t in PERIODS
-    }
-    chosen_prices = {
-        t: {c: data.prices[t][c][chosen_options[t][c]] for c in CLASSES}
-        for t in PERIODS
-    }
-    planned_sales = {
-        t: {c: float(pulp.value(s[t, c, chosen_options[t][c]])) for c in CLASSES}
-        for t in PERIODS
-    }
-
-    return DeterministicPlan(
-        expected_net_yield=float(pulp.value(prob.objective)),
-        planes_booked=int(round(pulp.value(n))),
-        chosen_options=chosen_options,
-        chosen_prices=chosen_prices,
-        planned_sales=planned_sales,
-        solver_status=status,
+    _add_capacity_constraints(
+        prob,
+        "pi",
+        sales_expr,
+        n,
+        data,
+        transfer_mode,
+        cap_rounding="round" if integer_seats else "none",
+        integer_transfers=integer_seats,
     )
+
+    _solve_cbc(prob)
+    realized = {
+        t: {
+            c: float(sum(pulp.value(s[t, c, h]) for h in OPTIONS))
+            for c in CLASSES
+        }
+        for t in PERIODS
+    }
+    return float(pulp.value(prob.objective)), int(round(pulp.value(n))), realized

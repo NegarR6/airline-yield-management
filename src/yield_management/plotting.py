@@ -1,18 +1,24 @@
 """Publication-quality plotting and sensitivity analysis for Yield Management.
 
 Supports both 'light' (notebook/paper) and 'dark' (Bento slide deck) themes.
+All axis bounds, labels, and sensitivity breakpoints are computed dynamically.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Dict, List, Literal, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 
 from .data import CLASSES, PERIODS, YieldProblemData
-from .models import DeterministicPlan, TransferMode, solve_period_1
+from .models import (
+    DeterministicPlan,
+    TransferMode,
+    compute_fleet_breakpoints,
+    solve_period_1,
+)
 from .simulation import RollingHorizonResult
 
 ThemeName = Literal["light", "dark"]
@@ -105,21 +111,30 @@ def plot_model_comparison(
     bars = ax.bar(labels, values, color=colors, width=0.50, edgecolor=pal["edge"], linewidth=1.0)
     ax.axhline(det_realized_yield, color=pal["det"], linestyle=":", linewidth=1.4, alpha=0.85)
 
+    val_min, val_max = min(values), max(values)
+    span = max(val_max - val_min, 10_000.0)
+    y_low = max(0.0, val_min - 0.90 * span)
+    y_high = val_max + 0.55 * span
+
     ax.set_ylabel("Realized Net Yield at Take-Off (£)")
-    ax.set_title("Operational Performance Comparison (3 Planes, Take-Off)", pad=12)
-    ax.set_ylim(160_000, max(values) * 1.055)
+    ax.set_title(
+        f"Operational Performance Comparison ({book_res.final_planes} Planes, Take-Off)",
+        pad=12,
+    )
+    ax.set_ylim(y_low, y_high)
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"£{x:,.0f}"))
 
+    text_offset = 0.04 * (y_high - y_low)
     for idx, (bar, val) in enumerate(zip(bars, values)):
         if idx == 0:
-            annotation = f"£{val:,.0f}\n(Baseline)"
+            annotation = f"£{val:,.0f}\n(Static Baseline)"
         else:
             diff = val - det_realized_yield
             pct = (diff / det_realized_yield) * 100.0
             annotation = f"£{val:,.0f}\n(+£{diff:,.0f} | +{pct:.1f}%)"
         ax.text(
             bar.get_x() + bar.get_width() / 2,
-            val + 1_100,
+            val + text_offset * 0.65,
             annotation,
             ha="center",
             va="bottom",
@@ -139,7 +154,7 @@ def plot_recourse_evolution(
     ext_res: RollingHorizonResult,
     theme: ThemeName = "light",
 ) -> Figure:
-    """Track how expected net yield updates weekly as demand uncertainty resolves."""
+    """Track how expected net yield updates weekly vs. static deterministic planning."""
     pal = _apply_theme(theme)
     fig, ax = plt.subplots(figsize=(9.6, 5.3))
 
@@ -163,6 +178,7 @@ def plot_recourse_evolution(
         ext_res.stage_solutions[3].expected_net_yield,
         ext_res.final_net_yield_integer_seats,
     ]
+    det_series = [det_plan.expected_net_yield, det_realized_yield]
 
     ax.plot(
         x_pos, book_series, marker="o", linewidth=2.6, markersize=8.5,
@@ -173,12 +189,11 @@ def plot_recourse_evolution(
         color=pal["ext"], label="Stochastic + Recourse (Per-Fleet Extension)",
     )
     ax.plot(
-        [0, 3], [det_plan.expected_net_yield, det_realized_yield],
+        [0, 3], det_series,
         marker="^", linestyle="--", linewidth=2.2, markersize=8.5,
         color=pal["det"], label="Deterministic Plan (Planned W1 → Realized)",
     )
 
-    # Non-overlapping label offsets per point
     book_offsets = [(8, -18), (0, -18), (4, -18), (-8, -19)]
     ext_offsets = [(8, -17), (-6, 11), (-14, 12), (-10, 11)]
 
@@ -206,11 +221,16 @@ def plot_recourse_evolution(
         fontsize=9.8, color=pal["det"], fontweight="bold",
     )
 
+    all_vals = book_series + ext_series + det_series
+    span = max(max(all_vals) - min(all_vals), 10_000.0)
+    y_low = min(all_vals) - 0.25 * span
+    y_high = max(all_vals) + 0.32 * span
+
     ax.set_xticks(x_pos)
     ax.set_xticklabels(x_labels)
     ax.set_ylabel("Net Yield (£)")
-    ax.set_title("Weekly Recourse Trajectory vs. Deterministic Optimism Trap", pad=12)
-    ax.set_ylim(164_000, 198_000)
+    ax.set_title("Weekly Recourse Trajectory vs. Deterministic Planning (Flaw of Averages)", pad=12)
+    ax.set_ylim(y_low, y_high)
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"£{x:,.0f}"))
 
     leg = ax.legend(loc="upper left", frameon=True, facecolor=pal["legend_bg"], edgecolor=pal["grid"])
@@ -228,7 +248,7 @@ def plot_seat_allocation(
     ext_res: RollingHorizonResult,
     theme: ThemeName = "light",
 ) -> Figure:
-    """Compare physical 3-plane class capacity against realized seats sold."""
+    """Compare physical fleet class capacity against realized seats sold."""
     pal = _apply_theme(theme)
     fig, ax = plt.subplots(figsize=(9.6, 5.2))
 
@@ -238,16 +258,22 @@ def plot_seat_allocation(
     book_totals = [sum(book_res.realized_sales[t][c] for t in PERIODS) for c in CLASSES]
     ext_totals = [sum(ext_res.realized_sales[t][c] for t in PERIODS) for c in CLASSES]
 
+    total_cap = int(sum(base_caps))
+    det_sum = int(round(sum(det_totals)))
+    book_sum = int(round(sum(book_totals)))
+    ext_sum = int(round(sum(ext_totals)))
+
     x_base = list(range(len(CLASSES)))
     w = 0.20
 
     series = [
-        ("Base Capacity (3 Planes)", base_caps, pal["base"], -1.5 * w),
-        ("Deterministic (361 / 366)", det_totals, pal["det"], -0.5 * w),
-        ("Stochastic Book (366 / 366)", book_totals, pal["book"], 0.5 * w),
-        ("Per-Fleet Ext. (366 / 366)", ext_totals, pal["ext"], 1.5 * w),
+        (f"Base Capacity ({n_planes} Planes)", base_caps, pal["base"], -1.5 * w),
+        (f"Deterministic ({det_sum} / {total_cap})", det_totals, pal["det"], -0.5 * w),
+        (f"Stochastic Book ({book_sum} / {total_cap})", book_totals, pal["book"], 0.5 * w),
+        (f"Per-Fleet Ext. ({ext_sum} / {total_cap})", ext_totals, pal["ext"], 1.5 * w),
     ]
 
+    max_bar = max(max(vals) for _, vals, _, _ in series)
     for label, vals, color, offset in series:
         positions = [x + offset for x in x_base]
         bars = ax.bar(
@@ -257,7 +283,7 @@ def plot_seat_allocation(
         for bar, val in zip(bars, vals):
             ax.text(
                 bar.get_x() + bar.get_width() / 2,
-                val + 2.2,
+                val + 0.015 * max_bar,
                 f"{int(round(val))}",
                 ha="center",
                 va="bottom",
@@ -268,9 +294,9 @@ def plot_seat_allocation(
 
     ax.set_xticks(x_base)
     ax.set_xticklabels([f"{c} Class" for c in CLASSES])
-    ax.set_ylabel("Seats Sold Across 3 Planes")
+    ax.set_ylabel(f"Seats Sold Across {n_planes} Planes")
     ax.set_title("Final Seat Allocation & Upward Capacity Reallocation (E → B → F)", pad=12)
-    ax.set_ylim(0, 172)
+    ax.set_ylim(0, max_bar * 1.24)
 
     leg = ax.legend(
         loc="upper left", ncol=2, frameon=True,
@@ -304,65 +330,121 @@ def run_plane_cost_sensitivity(
 def plot_plane_cost_sensitivity(
     data: YieldProblemData,
     transfer_mode: TransferMode = "williams_book",
-    precomputed: Tuple[List[float], List[float], List[int]] | None = None,
+    precomputed: Optional[Tuple[List[float], List[float], List[int]]] = None,
     theme: ThemeName = "light",
 ) -> Figure:
-    """Dual-axis sensitivity plot with highlighted n*=3 robustness zone."""
+    """Exact dual-axis sensitivity plot derived from analytical fleet revenues R*_n."""
     pal = _apply_theme(theme)
-    if precomputed is None:
-        sweep_costs = [float(c) for c in range(10_000, 140_000, 5_000)]
-        costs, yields, planes = run_plane_cost_sensitivity(
-            data, sweep_costs, transfer_mode=transfer_mode
-        )
-    else:
-        costs, yields, planes = precomputed
+    bp_rows = compute_fleet_breakpoints(data, transfer_mode=transfer_mode)
+    # Keep only regimes that are optimal on a non-empty cost interval
+    active_rows = [
+        row for row in bp_rows if row.cost_max is None or row.cost_min <= row.cost_max + 1e-6
+    ]
+    active_rows.sort(key=lambda r: r.cost_min)
 
-    costs_k = [c / 1_000.0 for c in costs]
-    yields_k = [y / 1_000.0 for y in yields]
+    highest_bp = max((r.cost_max for r in active_rows if r.cost_max is not None), default=130_000.0)
+    c_max_plot = max(highest_bp * 1.08, data.plane_cost * 1.5)
+    if precomputed is not None and precomputed[0]:
+        c_max_plot = max(c_max_plot, max(precomputed[0]))
+
+    # Build exact piecewise-linear yield curve Z*(c) and exact step curve n*(c)
+    curve_c_k: List[float] = []
+    curve_y_k: List[float] = []
+    step_c_k: List[float] = []
+    step_n: List[int] = []
+
+    current_row = None
+    for row in active_rows:
+        c_start = row.cost_min
+        c_end = row.cost_max if row.cost_max is not None else c_max_plot
+        if c_start <= data.plane_cost <= c_end + 1e-6:
+            current_row = row
+
+        y_start = row.expected_gross_revenue - row.planes * c_start
+        y_end = row.expected_gross_revenue - row.planes * c_end
+
+        if not curve_c_k or abs(curve_c_k[-1] - c_start / 1_000.0) > 1e-6:
+            curve_c_k.append(c_start / 1_000.0)
+            curve_y_k.append(y_start / 1_000.0)
+        curve_c_k.append(c_end / 1_000.0)
+        curve_y_k.append(y_end / 1_000.0)
+
+        step_c_k.extend([c_start / 1_000.0, c_end / 1_000.0])
+        step_n.extend([row.planes, row.planes])
 
     fig, ax1 = plt.subplots(figsize=(9.6, 5.3))
+    y_max_k = max(curve_y_k) if curve_y_k else 1.0
 
-    # Highlight exact analytical robustness band for n* = 3 (williams_book: £38.65k - £83.02k)
-    if transfer_mode == "williams_book":
-        ax1.axvspan(38.648, 83.017, color=pal["robust_fill"], alpha=0.10, zorder=0)
+    # Dynamically shade the exact robustness band for the current plane cost
+    if current_row is not None and current_row.cost_max is not None:
+        low_k = current_row.cost_min / 1_000.0
+        high_k = current_row.cost_max / 1_000.0
+        ax1.axvspan(low_k, high_k, color=pal["robust_fill"], alpha=0.11, zorder=0)
         ax1.text(
-            60.8, max(yields_k) * 0.90,
-            "Robust Zone (n* = 3)\n£38.6k – £83.0k",
-            ha="center", va="center", fontsize=9.5, fontweight="bold",
+            0.5 * (low_k + high_k),
+            y_max_k * 0.87,
+            f"Robust Zone (n* = {current_row.planes})\n£{low_k:.1f}k – £{high_k:.1f}k",
+            ha="center",
+            va="center",
+            fontsize=9.5,
+            fontweight="bold",
             color=pal["step"],
-            bbox=dict(boxstyle="round,pad=0.35", facecolor=pal["legend_bg"], edgecolor=pal["step"], alpha=0.9),
+            bbox=dict(
+                boxstyle="round,pad=0.35",
+                facecolor=pal["legend_bg"],
+                edgecolor=pal["step"],
+                alpha=0.92,
+            ),
         )
 
     line1 = ax1.plot(
-        costs_k, yields_k, marker="o", linewidth=2.5, markersize=6,
-        color=pal["book"], label="Period 1 Expected Net Yield (£k)",
+        curve_c_k, curve_y_k, linewidth=2.6, color=pal["book"],
+        label="Exact Period 1 Expected Net Yield Z*(c) (£k)",
     )
-    ax1.axvline(50.0, color=pal["det"], linestyle="--", linewidth=1.6)
+    # Mark exact analytical breakpoints on Z*(c)
+    bp_x = [r.cost_max / 1_000.0 for r in active_rows if r.cost_max is not None]
+    bp_y = [
+        (r.expected_gross_revenue - r.planes * r.cost_max) / 1_000.0
+        for r in active_rows if r.cost_max is not None
+    ]
+    ax1.scatter(bp_x, bp_y, color=pal["book"], edgecolor=pal["edge"], s=42, zorder=4)
+
+    curr_c_k = data.plane_cost / 1_000.0
+    curr_y_k = (
+        (current_row.expected_gross_revenue - current_row.planes * data.plane_cost) / 1_000.0
+        if current_row is not None
+        else solve_period_1(data, transfer_mode=transfer_mode).expected_net_yield / 1_000.0
+    )
+    ax1.axvline(curr_c_k, color=pal["det"], linestyle="--", linewidth=1.6)
+    ax1.scatter([curr_c_k], [curr_y_k], color=pal["det"], s=58, zorder=5)
     ax1.annotate(
-        "Current Cost\n(£50k / plane)",
-        xy=(50.0, 169.544),
-        xytext=(54.5, 212.0),
-        fontsize=9.5, fontweight="bold", color=pal["det"],
+        f"Current Cost\n(£{curr_c_k:.0f}k / plane)",
+        xy=(curr_c_k, curr_y_k),
+        xytext=(curr_c_k + 6.0, curr_y_k + 0.14 * y_max_k),
+        fontsize=9.5,
+        fontweight="bold",
+        color=pal["det"],
         arrowprops=dict(arrowstyle="->", color=pal["det"], lw=1.3),
     )
 
     ax1.set_xlabel("Plane Hire Cost c (£ Thousands per Plane)")
     ax1.set_ylabel("Expected Net Yield Z*(c) (£ Thousands)", color=pal["book"])
     ax1.tick_params(axis="y", labelcolor=pal["book"])
-    ax1.set_ylim(0, max(yields_k) * 1.08)
+    ax1.set_xlim(0, c_max_plot / 1_000.0)
+    ax1.set_ylim(0, y_max_k * 1.08)
 
     ax2 = ax1.twinx()
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_color(pal["step"])
     ax2.grid(False)
-    line2 = ax2.step(
-        costs_k, planes, where="mid", linewidth=2.6, linestyle="-",
-        color=pal["step"], label="Optimal Fleet Size (n*)",
+    line2 = ax2.plot(
+        step_c_k, step_n, linewidth=2.6, linestyle="-",
+        color=pal["step"], label="Exact Optimal Fleet Size (n*)",
     )
     ax2.set_ylabel("Optimal Number of Planes (n*)", color=pal["step"])
     ax2.tick_params(axis="y", labelcolor=pal["step"])
     ax2.set_yticks(range(0, data.max_planes + 1))
-    ax2.set_ylim(-0.2, data.max_planes + 0.5)
+    ax2.set_ylim(-0.25, data.max_planes + 0.55)
 
     lines = line1 + line2
     labels = [l.get_label() for l in lines]
