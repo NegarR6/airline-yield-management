@@ -6,7 +6,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PuLP](https://img.shields.io/badge/Solver-PuLP%20%7C%20CBC-2E86C1?style=for-the-badge)](https://coin-or.github.io/pulp/)
-[![Pytest](https://img.shields.io/badge/Tests-9%2F9%20Passing-1E8449?style=for-the-badge&logo=pytest&logoColor=white)](tests/test_models.py)
+[![Pytest](https://img.shields.io/badge/Tests-11%2F11%20Passing-1E8449?style=for-the-badge&logo=pytest&logoColor=white)](tests/test_models.py)
 [![Methodology](https://img.shields.io/badge/Method-Stochastic%20MILP-D35400?style=for-the-badge)](#mathematical-formulation)
 
 *Dynamic seat pricing, provisional fleet sizing, and adjacent capacity reallocation under demand uncertainty.*  
@@ -48,7 +48,7 @@ This repository provides a modular, reproducible Python implementation structure
 *\*Realized operational gain of the Williams stochastic policy depends on the deterministic baseline rule: **+0.6%** (`+£1,120`) vs. topping-up, **+4.1%** (`+£7,300`) vs. rolling deterministic, and **+5.7%** (`+£10,020`) vs. static deterministic.*
 
 ### Scientific Findings & Audit Highlights
-1. **Smaller Exact Equivalent MILP:** Eliminated **351 auxiliary revenue variables ($r$)** and **702 Big-M constraints** by writing revenue directly as $P_{tch} \cdot s$, cutting variables by **35.7%** (`982 → 631`) and constraints by **58.5%** (`1,200 → 498`) with the **exact same LP relaxation and optimal solution** (with analytically identical LP relaxation and pytest-verified identical MILP optimum).
+1. **Smaller Exact Equivalent MILP:** Eliminated **351 auxiliary revenue variables ($r$)** and **702 Big-M constraints** by writing revenue directly as $P_{tch} \cdot s$, cutting variables by **35.7%** (`982 → 631`) and constraints by **58.5%** (`1,200 → 498`) with the **exact same LP relaxation and optimal solution** (with analytically identical LP relaxation and pytest-verified identical MILP optimum).Both formulations achieve the exact same Period-1 LP relaxation (£172,928.67, n_LP = 3.3720, Integrality Gap = 2.00%), verified alongside Take-Off LP shadow prices via 11 automated pytest checks.
 2. **Formal VSS vs. Realized Gain:** Classical Stage-1 $VSS = RP - EEV(n, p_1) = \mathbf{£0}$ because the expected-value model selects the same Stage-1 decisions ($n=3$, Week 1 prices `£1200/£900/£500`). Fixing *all three weeks'* prices to the deterministic plan gives $EEV_{\text{all-prices}} = £167,163.65$, isolating an expected **multi-week price-recourse value of `£2,380`**.
 3. **Textbook Numerical Audit (Section 14.24):** Identified a 5-seat demand-cap violation in the printed deterministic table (`55` seats sold in Week 2 First Class vs. `50` actual demand in Table 12.19 = `£5,750`) and a `£300` summation error (`£180,210` printed vs. `£180,510` true sum), establishing the strict baseline at **`£174,760`**. Also quantified take-off transfer-cap rounding sensitivity: **`£183,760`** (strict floor caps `3/3/4`), **`£184,474`** (continuous unrounded `3.7/3.8/4.7`), and **`£184,780`** (book rounded `4/4/5`).
 4. **Per-Fleet Adjacent Extension & Ablation:** Scaling the 10% transfer cap to fleet capacity ($0.1 C_c n$) with directed adjacent flows ($F \leftrightarrow B$, $B \leftrightarrow E$) raises realized net yield by **`+£6,380` (+3.5% over book)**. Controlled ablation (`fleet_scaled_only` also reaches `£191,160` at take-off) confirms fleet-scaling drives the realized gain while adjacency prevents non-physical $E \to F$ transfers.
@@ -165,7 +165,7 @@ airline-yield-management/
 │       ├── simulation.py                       # Rolling-horizon recourse, VSS/EEV & deterministic baselines
 │       └── plotting.py                         # Dynamic dual-theme plotting & analytical sensitivity visualization
 └── tests/
-    └── test_models.py                          # 9 automated pytest benchmark, equivalence & validation tests
+    └── test_models.py                          # 11 automated pytest benchmark, equivalence & validation tests
 ```
 
 ---
@@ -194,7 +194,7 @@ python main.py
 # Regenerate all 300-DPI light & dark figures
 python generate_charts.py
 
-# Run all 9 automated tests
+# Run all 11 automated tests
 python -m pytest -v
 ```
 

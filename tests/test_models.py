@@ -1,4 +1,4 @@
-"""Automated verification tests for Williams (5th ed.) benchmarks, equivalence, VSS, and breakpoints."""
+"""Automated verification tests for Williams (5th ed.) benchmarks, equivalence, VSS, duality & breakpoints."""
 
 from dataclasses import replace
 
@@ -6,6 +6,8 @@ import pytest
 
 from src.yield_management.data import CLASSES, PERIODS, load_williams_data
 from src.yield_management.models import (
+    analyze_period_1_lp_relaxation,
+    analyze_takeoff_duality,
     compute_fleet_breakpoints,
     solve_period_1_with_dimensions,
     solve_takeoff_allocation,
@@ -151,3 +153,62 @@ def test_invalid_fixed_planes_raises_value_error() -> None:
             max_rec_sales_p3={"First": 10.0, "Business": 10.0, "Economy": 10.0},
             fixed_planes=data.max_planes + 1,
         )
+
+
+def test_compact_and_bigm_have_identical_lp_relaxation() -> None:
+    """Prove numerically that compact reformulation is smaller (not tighter): identical LP bound."""
+    data = load_williams_data()
+    rep = analyze_period_1_lp_relaxation(data, transfer_mode="williams_book")
+
+    assert rep.compact_lp_optimum == pytest.approx(rep.bigm_lp_optimum, rel=1e-6)
+    assert rep.compact_lp_optimum >= rep.milp_optimum - 1e-6
+    assert rep.integrality_gap_pct >= 0.0
+
+
+def test_takeoff_shadow_prices_and_complementary_slackness() -> None:
+    """Verify exact LP shadow prices and complementary slackness at Take-Off."""
+    data = load_williams_data()
+
+    # 1) Williams Book Take-Off LP
+    book_res = run_rolling_horizon_stochastic(data, transfer_mode="williams_book")
+    c_p12 = {c: book_res.realized_sales[1][c] + book_res.realized_sales[2][c] for c in CLASSES}
+    rev_p12 = book_res.realized_revenue_by_period[1] + book_res.realized_revenue_by_period[2]
+    obj_book, rows_book = analyze_takeoff_duality(
+        data,
+        committed_sales_p12=c_p12,
+        committed_rev_p12=rev_p12,
+        chosen_options_p3=book_res.stage_solutions[3].chosen_options,
+        max_rec_sales_p3=book_res.stage_solutions[3].max_recommended_sales,
+        transfer_mode="williams_book",
+        fixed_planes=3,
+    )
+    duals_b = {row.constraint_name: row for row in rows_book}
+    assert obj_book == pytest.approx(184_474.0, abs=1e-4)
+    assert duals_b["cap_First"].shadow_price == pytest.approx(1_500.0, abs=1e-4)
+    assert duals_b["cap_Business"].shadow_price == pytest.approx(800.0, abs=1e-4)
+    assert duals_b["cap_Economy"].shadow_price == pytest.approx(480.0, abs=1e-4)
+    assert duals_b["vlim_First"].shadow_price == pytest.approx(700.0, abs=1e-4)
+    assert duals_b["ulim_Economy"].shadow_price == pytest.approx(320.0, abs=1e-4)
+    for row in rows_book:
+        if row.constraint_name != "transfer_balance":
+            assert abs(row.shadow_price * row.slack) < 1e-4
+
+    # 2) Per-Fleet Adjacent Extension Take-Off LP
+    ext_res = run_rolling_horizon_stochastic(data, transfer_mode="per_fleet_adjacent")
+    obj_ext, rows_ext = analyze_takeoff_duality(
+        data,
+        committed_sales_p12=c_p12,
+        committed_rev_p12=rev_p12,
+        chosen_options_p3=ext_res.stage_solutions[3].chosen_options,
+        max_rec_sales_p3=ext_res.stage_solutions[3].max_recommended_sales,
+        transfer_mode="per_fleet_adjacent",
+        fixed_planes=3,
+    )
+    duals_e = {row.constraint_name: row for row in rows_ext}
+    assert obj_ext == pytest.approx(191_192.0, abs=1e-4)
+    assert duals_e["cap_First"].shadow_price == pytest.approx(800.0, abs=1e-4)
+    assert duals_e["dem_W3_First"].shadow_price == pytest.approx(700.0, abs=1e-4)
+    assert duals_e["tlim_Business"].shadow_price == pytest.approx(0.0, abs=1e-4)
+    assert duals_e["tlim_Economy"].shadow_price == pytest.approx(320.0, abs=1e-4)
+    for row in rows_ext:
+        assert abs(row.shadow_price * row.slack) < 1e-4

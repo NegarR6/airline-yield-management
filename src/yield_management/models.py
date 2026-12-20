@@ -63,6 +63,29 @@ class FleetBreakpointRow:
     cost_max: Optional[float]
 
 
+@dataclass(frozen=True)
+class LPRelaxationReport:
+    """Comparison between Period-1 MILP optimum and LP relaxation (Compact vs. Big-M)."""
+
+    milp_optimum: float
+    compact_lp_optimum: float
+    bigm_lp_optimum: float
+    compact_lp_planes: float
+    integrality_gap_pct: float
+    compact_dims: ModelDimensions
+    bigm_dims: ModelDimensions
+
+
+@dataclass(frozen=True)
+class DualConstraintRow:
+    """Shadow price (dual variable) and slack for a single LP constraint."""
+
+    constraint_name: str
+    shadow_price: float
+    slack: float
+    is_binding: bool
+
+
 def _solve_cbc(prob: pulp.LpProblem) -> str:
     """Solve an LP/MILP problem silently using CBC and assert optimality."""
     solver = pulp.PULP_CBC_CMD(msg=False)
@@ -169,19 +192,22 @@ def _add_capacity_constraints(
         raise ValueError(f"Unknown transfer_mode: {transfer_mode}")
 
 
-def _make_planes_var(data: YieldProblemData, fixed_planes: Optional[int]) -> pulp.LpVariable:
-    """Create the integer fleet variable n, optionally fixed to a specific value."""
+def _make_planes_var(
+    data: YieldProblemData,
+    fixed_planes: Optional[int],
+    relax_integrality: bool = False,
+) -> pulp.LpVariable:
+    """Create the fleet variable n, optionally fixed or LP-relaxed."""
+    cat = pulp.LpContinuous if relax_integrality else pulp.LpInteger
     if fixed_planes is not None:
         if not (0 <= fixed_planes <= data.max_planes):
             raise ValueError(
                 f"fixed_planes must be in [0, {data.max_planes}], got {fixed_planes}"
             )
         return pulp.LpVariable(
-            "n_planes", lowBound=fixed_planes, upBound=fixed_planes, cat=pulp.LpInteger
+            "n_planes", lowBound=fixed_planes, upBound=fixed_planes, cat=cat
         )
-    return pulp.LpVariable(
-        "n_planes", lowBound=0, upBound=data.max_planes, cat=pulp.LpInteger
-    )
+    return pulp.LpVariable("n_planes", lowBound=0, upBound=data.max_planes, cat=cat)
 
 
 def build_period_1_model(
@@ -191,8 +217,9 @@ def build_period_1_model(
     fixed_planes: Optional[int] = None,
     fixed_p1_options: Optional[Dict[str, int]] = None,
     fixed_all_price_options: Optional[Dict[int, Dict[str, int]]] = None,
+    relax_integrality: bool = False,
 ) -> Tuple[pulp.LpProblem, Dict[str, Any]]:
-    """Build the 3-stage stochastic MILP at the start of Period 1.
+    """Build the 3-stage stochastic MILP (or LP relaxation) at the start of Period 1.
 
     Setting `include_big_m_revenue=True` builds Williams's full printed formulation
     with 351 auxiliary revenue variables (r) and 702 Big-M constraints for exact
@@ -205,7 +232,7 @@ def build_period_1_model(
     )
     prob = pulp.LpProblem(name, pulp.LpMaximize)
 
-    n = _make_planes_var(data, fixed_planes)
+    n = _make_planes_var(data, fixed_planes, relax_integrality=relax_integrality)
 
     p1_fix = fixed_all_price_options[1] if fixed_all_price_options else fixed_p1_options
     p2_fix = fixed_all_price_options[2] if fixed_all_price_options else None
@@ -213,9 +240,12 @@ def build_period_1_model(
 
     def _binary_var(vname: str, fixed_choice: Optional[int], opt: int) -> pulp.LpVariable:
         if fixed_choice is None:
+            if relax_integrality:
+                return pulp.LpVariable(vname, lowBound=0, upBound=1, cat=pulp.LpContinuous)
             return pulp.LpVariable(vname, cat=pulp.LpBinary)
         val = 1 if opt == fixed_choice else 0
-        return pulp.LpVariable(vname, lowBound=val, upBound=val, cat=pulp.LpInteger)
+        cat = pulp.LpContinuous if relax_integrality else pulp.LpInteger
+        return pulp.LpVariable(vname, lowBound=val, upBound=val, cat=cat)
 
     p1 = {
         (c, h): _binary_var(f"p1_{c}_{h}", p1_fix[c] if p1_fix else None, h)
@@ -797,3 +827,147 @@ def solve_perfect_information_hindsight(
         for t in PERIODS
     }
     return float(pulp.value(prob.objective)), int(round(pulp.value(n))), realized
+
+
+def analyze_period_1_lp_relaxation(
+    data: YieldProblemData,
+    transfer_mode: TransferMode = "williams_book",
+) -> LPRelaxationReport:
+    """Numerically verify identical LP relaxations (Compact vs. Big-M) and compute integrality gap."""
+    milp_sol, compact_dims = solve_period_1_with_dimensions(
+        data, transfer_mode=transfer_mode, include_big_m_revenue=False
+    )
+
+    prob_c, handles_c = build_period_1_model(
+        data,
+        transfer_mode=transfer_mode,
+        include_big_m_revenue=False,
+        relax_integrality=True,
+    )
+    if prob_c.isMIP():
+        raise RuntimeError("Compact LP relaxation must not contain integer variables.")
+    _solve_cbc(prob_c)
+    compact_lp_opt = float(pulp.value(prob_c.objective))
+    compact_lp_n = float(pulp.value(handles_c["n"]))
+
+    prob_b, _ = build_period_1_model(
+        data,
+        transfer_mode=transfer_mode,
+        include_big_m_revenue=True,
+        relax_integrality=True,
+    )
+    bigm_dims = ModelDimensions(
+        num_variables=len(prob_b.variables()),
+        num_constraints=len(prob_b.constraints),
+    )
+    if prob_b.isMIP():
+        raise RuntimeError("Big-M LP relaxation must not contain integer variables.")
+    _solve_cbc(prob_b)
+    bigm_lp_opt = float(pulp.value(prob_b.objective))
+
+    gap_pct = (compact_lp_opt - milp_sol.expected_net_yield) / milp_sol.expected_net_yield * 100.0
+    return LPRelaxationReport(
+        milp_optimum=milp_sol.expected_net_yield,
+        compact_lp_optimum=compact_lp_opt,
+        bigm_lp_optimum=bigm_lp_opt,
+        compact_lp_planes=compact_lp_n,
+        integrality_gap_pct=gap_pct,
+        compact_dims=compact_dims,
+        bigm_dims=bigm_dims,
+    )
+
+
+def analyze_takeoff_duality(
+    data: YieldProblemData,
+    committed_sales_p12: Dict[str, float],
+    committed_rev_p12: float,
+    chosen_options_p3: Dict[str, int],
+    max_rec_sales_p3: Dict[str, float],
+    transfer_mode: TransferMode = "williams_book",
+    fixed_planes: int = 3,
+) -> Tuple[float, List[DualConstraintRow]]:
+    """Solve the pure continuous Take-Off LP and extract exact shadow prices & slacks."""
+    prob = pulp.LpProblem(f"Takeoff_Duality_{transfer_mode}", pulp.LpMaximize)
+    r = data.transfer_limit_ratio
+    n_val = float(fixed_planes)
+
+    # All variables strictly continuous with explicit named upper-bound constraints
+    # so CBC exposes every shadow price cleanly via constraint.pi.
+    s3 = {c: pulp.LpVariable(f"s3_{c}", lowBound=0, cat=pulp.LpContinuous) for c in CLASSES}
+    prob += (
+        committed_rev_p12
+        + pulp.lpSum(data.prices[3][c][chosen_options_p3[c]] * s3[c] for c in CLASSES)
+        - data.plane_cost * n_val
+    )
+
+    for c in CLASSES:
+        opt = chosen_options_p3[c]
+        # Bound by true Week 3 market demand to avoid artificial primal degeneracy from Period-3 capacity caps.
+        realized_cap = float(data.actual_demand[3][c][opt])
+        prob += (s3[c] <= realized_cap, f"dem_W3_{c}")
+
+    if transfer_mode in ("williams_book", "fleet_scaled_only"):
+        scale = 1.0 if transfer_mode == "williams_book" else n_val
+        u = {c: pulp.LpVariable(f"u_{c}", lowBound=0, cat=pulp.LpContinuous) for c in CLASSES}
+        v = {c: pulp.LpVariable(f"v_{c}", lowBound=0, cat=pulp.LpContinuous) for c in CLASSES}
+        for c in CLASSES:
+            cap_lim = r * data.seat_capacity[c] * scale
+            prob += (
+                committed_sales_p12[c] + s3[c] + u[c] - v[c] <= data.seat_capacity[c] * n_val,
+                f"cap_{c}",
+            )
+            prob += (u[c] <= cap_lim, f"ulim_{c}")
+            prob += (v[c] <= cap_lim, f"vlim_{c}")
+        prob += (
+            pulp.lpSum(u[c] for c in CLASSES) - pulp.lpSum(v[c] for c in CLASSES) == 0,
+            "transfer_balance",
+        )
+    elif transfer_mode == "per_fleet_adjacent":
+        t_fb = pulp.LpVariable("t_FB", lowBound=0, cat=pulp.LpContinuous)
+        t_bf = pulp.LpVariable("t_BF", lowBound=0, cat=pulp.LpContinuous)
+        t_be = pulp.LpVariable("t_BE", lowBound=0, cat=pulp.LpContinuous)
+        t_eb = pulp.LpVariable("t_EB", lowBound=0, cat=pulp.LpContinuous)
+
+        prob += (
+            committed_sales_p12["First"] + s3["First"] + t_fb - t_bf
+            <= data.seat_capacity["First"] * n_val,
+            "cap_First",
+        )
+        prob += (
+            committed_sales_p12["Business"] + s3["Business"] + t_bf + t_be - t_fb - t_eb
+            <= data.seat_capacity["Business"] * n_val,
+            "cap_Business",
+        )
+        prob += (
+            committed_sales_p12["Economy"] + s3["Economy"] + t_eb - t_be
+            <= data.seat_capacity["Economy"] * n_val,
+            "cap_Economy",
+        )
+
+        prob += (t_fb <= r * data.seat_capacity["First"] * n_val, "tlim_First")
+        prob += (t_bf + t_be <= r * data.seat_capacity["Business"] * n_val, "tlim_Business")
+        prob += (t_eb <= r * data.seat_capacity["Economy"] * n_val, "tlim_Economy")
+    else:
+        raise ValueError(f"Unknown transfer_mode: {transfer_mode}")
+
+    if prob.isMIP():
+        raise RuntimeError("Take-Off duality model must be a pure LP.")
+    _solve_cbc(prob)
+
+    rows: List[DualConstraintRow] = []
+    for name, con in prob.constraints.items():
+        pi_raw = 0.0 if con.pi is None else float(con.pi)
+        pi_clean = 0.0 if abs(pi_raw) < 1e-7 else pi_raw
+        # For <= constraints, pulp.value(con) = LHS - RHS <= 0, so physical slack = -value(con) >= 0.
+        slack_raw = -float(pulp.value(con))
+        slack_clean = 0.0 if abs(slack_raw) < 1e-7 else slack_raw
+        rows.append(
+            DualConstraintRow(
+                constraint_name=name,
+                shadow_price=pi_clean,
+                slack=slack_clean,
+                is_binding=abs(slack_clean) < 1e-5,
+            )
+        )
+
+    return float(pulp.value(prob.objective)), rows
